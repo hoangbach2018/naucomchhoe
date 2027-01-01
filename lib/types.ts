@@ -47,6 +47,28 @@ export interface RecentLogEntry {
   reminderScheduled?: boolean;
 }
 
+export interface SheetRow {
+  rowNumber: number;
+  ngay: string;
+  dai: string;
+  ia: string;
+  an: string;
+  ngu: string;
+  day: string;
+  ti: string;
+  bim: string;
+  hut: string;
+  ghichu: string;
+}
+
+export interface RecentResponse {
+  ok: boolean;
+  updatedAt?: string;
+  rows: SheetRow[];
+  error?: string;
+  message?: string;
+}
+
 export const ACTIVITY_META: Record<
   LogType,
   {

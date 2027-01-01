@@ -1,14 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   BarChart3,
-  CheckCircle2,
   Clock,
   Cloud,
   LogOut,
   PlusCircle,
+  RefreshCw,
   Send,
+  Trash2,
   X,
 } from "lucide-react";
 import PinLock from "./PinLock";
@@ -17,10 +18,9 @@ import {
   ACTIVITY_META,
   type LogResponse,
   type LogType,
-  type RecentLogEntry,
+  type RecentResponse,
+  type SheetRow,
 } from "@/lib/types";
-
-const RECENT_STORAGE_KEY = "may_tracker_recent_v1";
 
 const QUICK_ONE_TAP: LogType[] = ["dai", "bim", "ngu", "day"];
 const DETAIL_CARDS: LogType[] = ["an", "ti", "hut", "ia", "note"];
@@ -54,6 +54,57 @@ function getVietnamNow() {
   return { date: dateFmt, time: timeFmt };
 }
 
+function isNonZero(v: string | undefined): boolean {
+  const s = (v ?? "").trim();
+  return s !== "" && s !== "0" && s !== "=0";
+}
+
+function describeSheetRow(row: SheetRow): {
+  icon: string;
+  label: string;
+  detail: string;
+} {
+  const parts: string[] = [];
+  let primaryType: LogType = "note";
+
+  if (isNonZero(row.dai)) {
+    primaryType = "dai";
+    parts.push("1 lần");
+  } else if (isNonZero(row.ia)) {
+    primaryType = "ia";
+    parts.push("1 lần");
+  } else if (isNonZero(row.bim)) {
+    primaryType = "bim";
+    parts.push("1 lần");
+  } else if (isNonZero(row.an)) {
+    primaryType = "an";
+    parts.push(`${row.an} ml`);
+  } else if (isNonZero(row.hut)) {
+    primaryType = "hut";
+    parts.push(`${row.hut} ml`);
+  } else if (isNonZero(row.ti)) {
+    primaryType = "ti";
+    parts.push(`${row.ti} phút`);
+  } else if (isNonZero(row.ngu)) {
+    primaryType = "ngu";
+    parts.push(`Lúc ${row.ngu}`);
+  } else if (isNonZero(row.day)) {
+    primaryType = "day";
+    parts.push(`Lúc ${row.day}`);
+  }
+
+  if (row.ghichu) {
+    parts.push(row.ghichu);
+  }
+
+  const meta = ACTIVITY_META[primaryType];
+  return {
+    icon: meta.icon,
+    label: meta.label,
+    detail: parts.join(" • ") || "Không có chi tiết",
+  };
+}
+
 export default function TrackerApp() {
   const [authReady, setAuthReady] = useState(false);
   const [pinRequired, setPinRequired] = useState(false);
@@ -75,19 +126,35 @@ export default function TrackerApp() {
     text: string;
   } | null>(null);
 
-  const [recentLogs, setRecentLogs] = useState<RecentLogEntry[]>([]);
+  const [recentRows, setRecentRows] = useState<SheetRow[]>([]);
+  const [loadingRecent, setLoadingRecent] = useState(false);
+  const [recentError, setRecentError] = useState("");
+  const [confirmDeleteRow, setConfirmDeleteRow] = useState<SheetRow | null>(null);
+  const [deletingRow, setDeletingRow] = useState<number | null>(null);
+
+  const fetchRecent = useCallback(async () => {
+    setLoadingRecent(true);
+    setRecentError("");
+    try {
+      const res = await fetch("/api/recent", { cache: "no-store" });
+      if (res.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
+      const data: RecentResponse = await res.json();
+      if (!res.ok || !data.ok) {
+        setRecentError(data.message || "Không tải được danh sách gần đây.");
+        return;
+      }
+      setRecentRows(Array.isArray(data.rows) ? data.rows : []);
+    } catch {
+      setRecentError("Không kết nối được tới server.");
+    } finally {
+      setLoadingRecent(false);
+    }
+  }, []);
 
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(RECENT_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) setRecentLogs(parsed);
-      }
-    } catch {
-      // ignore storage errors
-    }
-
     fetch("/api/auth", { cache: "no-store" })
       .then((r) => r.json())
       .then((data) => {
@@ -101,6 +168,12 @@ export default function TrackerApp() {
   }, []);
 
   useEffect(() => {
+    if (authReady && authenticated) {
+      fetchRecent();
+    }
+  }, [authReady, authenticated, fetchRecent]);
+
+  useEffect(() => {
     const id = window.setInterval(() => setClock(getVietnamNow()), 30000);
     return () => window.clearInterval(id);
   }, []);
@@ -111,18 +184,6 @@ export default function TrackerApp() {
     return () => window.clearTimeout(id);
   }, [toast]);
 
-  function pushRecent(entry: RecentLogEntry) {
-    setRecentLogs((prev) => {
-      const next = [entry, ...prev].slice(0, 12);
-      try {
-        localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
-  }
-
   function openSheet(type: LogType) {
     setActiveSheet(type);
     setInputValue(
@@ -132,7 +193,7 @@ export default function TrackerApp() {
   }
 
   async function submitLog(type: LogType, value?: number, note?: string) {
-    if (submitting) return;
+    if (submitting || deletingRow !== null) return;
     setSubmitting(type);
 
     try {
@@ -174,25 +235,17 @@ export default function TrackerApp() {
       if (note?.trim()) {
         detailParts.push(note.trim());
       }
-      const detail = detailParts.join(" • ") || "1 lần";
-
-      pushRecent({
-        id: `${Date.now()}-${type}`,
-        type,
-        label: meta.label,
-        detail,
-        timeText: data.ngay || `${clock.date} ${clock.time}`,
-        reminderScheduled: data.reminderScheduled,
-      });
+      const detail = detailParts.join(" • ");
 
       setToast({
         type: "success",
         text: data.reminderScheduled
           ? `Đã lưu ${meta.label} + hẹn nhắc Zalo 1h45p`
-          : `Đã lưu ${meta.label}${detailParts.length ? `: ${detail}` : ""}`,
+          : `Đã lưu ${meta.label}${detail ? `: ${detail}` : ""}`,
       });
       setActiveSheet(null);
       setInputNote("");
+      await fetchRecent();
     } catch {
       setToast({
         type: "error",
@@ -200,6 +253,48 @@ export default function TrackerApp() {
       });
     } finally {
       setSubmitting(null);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!confirmDeleteRow || deletingRow !== null) return;
+    const rowNumber = confirmDeleteRow.rowNumber;
+    setDeletingRow(rowNumber);
+
+    try {
+      const res = await fetch("/api/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rowNumber }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (res.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
+
+      if (!res.ok || !data.ok) {
+        setToast({
+          type: "error",
+          text: data.message || "Xóa thất bại, vui lòng thử lại.",
+        });
+        return;
+      }
+
+      setConfirmDeleteRow(null);
+      setToast({
+        type: "success",
+        text: `Đã xóa dòng #${rowNumber} khỏi Google Sheet.`,
+      });
+      await fetchRecent();
+    } catch {
+      setToast({
+        type: "error",
+        text: "Không kết nối được tới server.",
+      });
+    } finally {
+      setDeletingRow(null);
     }
   }
 
@@ -337,7 +432,7 @@ export default function TrackerApp() {
                   <button
                     key={type}
                     type="button"
-                    disabled={submitting !== null}
+                    disabled={submitting !== null || deletingRow !== null}
                     onClick={() => submitLog(type)}
                     className={`flex flex-col items-center justify-center gap-1.5 rounded-3xl border px-4 py-5 shadow-card transition active:scale-[0.97] disabled:opacity-60 ${meta.bg} ${meta.border}`}
                   >
@@ -394,58 +489,79 @@ export default function TrackerApp() {
             </div>
           </section>
 
-          {/* Recent local logs */}
+          {/* Real recent logs from Google Sheet */}
           <section>
             <div className="mb-2.5 flex items-center justify-between px-1">
               <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Vừa ghi gần đây
+                20 dòng mới nhất trên Sheet
               </h2>
-              {recentLogs.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRecentLogs([]);
-                    localStorage.removeItem(RECENT_STORAGE_KEY);
-                  }}
-                  className="text-[11px] font-medium text-slate-400 hover:text-slate-600"
-                >
-                  Xóa lịch sử máy
-                </button>
-              ) : null}
+              <button
+                type="button"
+                onClick={fetchRecent}
+                disabled={loadingRecent}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-sky-700 hover:bg-sky-50 disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${loadingRecent ? "animate-spin" : ""}`}
+                />
+                Làm mới
+              </button>
             </div>
 
-            {recentLogs.length === 0 ? (
+            {recentError ? (
+              <div className="mb-2 rounded-2xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+                {recentError}
+              </div>
+            ) : null}
+
+            {loadingRecent && recentRows.length === 0 ? (
+              <div className="space-y-2">
+                {[0, 1, 2].map((i) => (
+                  <div
+                    key={i}
+                    className="h-14 animate-pulse rounded-2xl border border-sky-100 bg-white/80"
+                  />
+                ))}
+              </div>
+            ) : recentRows.length === 0 ? (
               <div className="rounded-3xl border border-dashed border-sky-200 bg-white/70 px-4 py-6 text-center text-xs text-slate-500">
-                Chưa có lượt ghi nào từ trình duyệt này. Bấm một nút ở trên để
-                ghi thẳng vào Google Sheet <strong>Mây</strong>.
+                Chưa tải được dữ liệu từ Google Sheet <strong>Mây</strong>.
               </div>
             ) : (
               <ul className="space-y-2">
-                {recentLogs.map((item) => {
-                  const meta = ACTIVITY_META[item.type];
+                {recentRows.map((row) => {
+                  const info = describeSheetRow(row);
+                  const isDeleting = deletingRow === row.rowNumber;
                   return (
                     <li
-                      key={item.id}
+                      key={`${row.rowNumber}-${row.ngay}`}
                       className="flex items-center justify-between gap-3 rounded-2xl border border-slate-100 bg-white px-3.5 py-2.5 shadow-sm"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="text-xl leading-none">{meta.icon}</span>
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span className="text-xl leading-none">{info.icon}</span>
                         <div className="min-w-0">
                           <p className="truncate text-sm font-semibold text-slate-800">
-                            {item.label}{" "}
+                            {info.label}{" "}
                             <span className="font-normal text-slate-500">
-                              • {item.detail}
+                              • {info.detail}
                             </span>
                           </p>
                           <p className="text-[11px] text-slate-400">
-                            {item.timeText}
-                            {item.reminderScheduled
-                              ? " • Đã hẹn nhắc Zalo 1h45p"
-                              : ""}
+                            {row.ngay || "Không rõ giờ"} • Dòng #{row.rowNumber}
                           </p>
                         </div>
                       </div>
-                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                      <button
+                        type="button"
+                        disabled={deletingRow !== null || submitting !== null}
+                        onClick={() => setConfirmDeleteRow(row)}
+                        title="Xóa dòng này khỏi Google Sheet"
+                        className="shrink-0 rounded-xl p-2 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 active:scale-95 disabled:opacity-40"
+                      >
+                        <Trash2
+                          className={`h-4 w-4 ${isDeleting ? "animate-pulse" : ""}`}
+                        />
+                      </button>
                     </li>
                   );
                 })}
@@ -468,6 +584,49 @@ export default function TrackerApp() {
             }`}
           >
             {toast.text}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Confirm Delete Modal */}
+      {confirmDeleteRow ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]">
+          <div
+            className="absolute inset-0"
+            onClick={() => deletingRow === null && setConfirmDeleteRow(null)}
+          />
+          <div className="animate-pop-in relative z-10 w-full max-w-sm rounded-3xl bg-white p-5 shadow-2xl">
+            <h3 className="text-base font-bold text-slate-800">
+              Xóa dòng #{confirmDeleteRow.rowNumber}?
+            </h3>
+            <p className="mt-1.5 text-sm text-slate-600">
+              {(() => {
+                const info = describeSheetRow(confirmDeleteRow);
+                return `${info.icon} ${info.label} • ${info.detail}`;
+              })()}
+            </p>
+            <p className="mt-1 text-xs text-slate-400">
+              {confirmDeleteRow.ngay || "Không rõ giờ"} — thao tác này sẽ xóa
+              trực tiếp trên Google Sheet <strong>Mây</strong>.
+            </p>
+            <div className="mt-5 grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={deletingRow !== null}
+                onClick={() => setConfirmDeleteRow(null)}
+                className="rounded-2xl border border-slate-200 bg-slate-50 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={deletingRow !== null}
+                onClick={handleConfirmDelete}
+                className="rounded-2xl bg-rose-600 py-2.5 text-sm font-bold text-white hover:bg-rose-700 active:scale-[0.98] disabled:opacity-60"
+              >
+                {deletingRow !== null ? "Đang xóa..." : "Xóa khỏi Sheet"}
+              </button>
+            </div>
           </div>
         </div>
       ) : null}
